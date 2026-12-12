@@ -1,0 +1,43 @@
+[package]
+name = "orbital"
+version = "0.2.0"
+description = "ORBITAL — real-time interview copilot grounded in your resume and the job description"
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+name = "orbital_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+cpal = "0.15"
+hound = "3"
+anyhow = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+libloading = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+xcap = "=0.10.0"
+keyring = { version = "3", features = ["windows-native"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
