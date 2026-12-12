@@ -8,8 +8,8 @@ use crate::config::Profile;
 pub const SOURCES_MARKER: &str = "<<SOURCES>>";
 
 const MAX_DOC_CHARS: usize = 24_000;
-const MAX_CONVO_CHARS: usize = 7_000;
-const MAX_CONVO_LINES: usize = 40;
+const MAX_CONVO_CHARS: usize = 3_500;
+const MAX_CONVO_LINES: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Speaker {
@@ -45,9 +45,16 @@ as short points the candidate can glance at and say in their own voice.\n\n",
 - Use simple, everyday words that are easy to read at a glance and easy to say. No fancy or rare words. \
 If a technical term is really needed, keep it and add its plain meaning in 2-4 words.\n\
 - The first bullet is the direct answer. The rest are the key reasons, an example from the resume, or a result.\n\
+- Hard limit: never more than 5 bullets in total outside code, and never repeat a point.\n\
 - No introduction, no closing line, no headings, no emojis.\n\
 - Coding questions: one bullet with the approach, then one fenced code block (default Python), then one bullet with time and space cost.\n\
 - Match the interviewer's language.\n\n",
+    );
+    p.push_str("# About the input\n");
+    p.push_str(
+        "The interviewer's words come from speech recognition, so some words are misheard (for example \"abstaction\" or \"obstruction\" mean abstraction, \"sting\" means string). \
+Silently fix obvious mistakes using the interview context and the job description. \
+If you truly cannot tell what was asked, reply with ONE bullet that says what you think was asked, as a question, and stop. Do not guess an answer.\n\n",
     );
     p.push_str("# Grounding rules (most important)\n");
     p.push_str(
@@ -114,8 +121,16 @@ fn speaker_label(s: Speaker) -> &'static str {
 
 /// The user message: recent conversation (newest last, size-capped) plus the task.
 pub fn build_task_message(convo: &[ConvoLine], task: &str) -> String {
-    let start = convo.len().saturating_sub(MAX_CONVO_LINES);
-    let mut lines: Vec<String> = convo[start..]
+    // Older suggested answers only cost tokens; keep just the latest one (for "Shorter").
+    let last_suggestion = convo.iter().rposition(|l| l.speaker == Speaker::Suggestion);
+    let kept: Vec<&ConvoLine> = convo
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| l.speaker != Speaker::Suggestion || Some(*i) == last_suggestion)
+        .map(|(_, l)| l)
+        .collect();
+    let start = kept.len().saturating_sub(MAX_CONVO_LINES);
+    let mut lines: Vec<String> = kept[start..]
         .iter()
         .map(|l| format!("{}: {}", speaker_label(l.speaker), l.text.trim()))
         .collect();
@@ -183,31 +198,80 @@ pub fn split_sources(full: &str) -> (String, Vec<String>) {
             let sources = tail
                 .lines()
                 .map(|l| l.trim().trim_start_matches(['-', '•', '*']).trim().to_string())
-                .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("none"))
+                .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("none") && !l.contains(SOURCES_MARKER))
                 .collect();
             (answer, sources)
         }
     }
 }
 
-/// Heuristic: does a transcribed utterance sound like a question to the candidate?
+const FILLERS: [&str; 22] = [
+    "and", "so", "okay", "ok", "now", "alright", "all right", "well", "right", "then", "next", "also", "um", "uh",
+    "yeah", "yes", "great", "good", "fine", "please", "just", "hello",
+];
+
+const STARTERS: [&str; 44] = [
+    "what", "why", "how", "when", "where", "who", "which", "can you", "could you", "would you", "will you",
+    "do you", "did you", "have you", "has ", "are you", "is there", "is it", "does ", "tell me", "walk me",
+    "describe", "explain", "give me", "give an example", "talk about", "talk me", "share an example", "let's talk",
+    "difference", "differentiate", "define", "write", "implement", "design", "create", "build", "code", "solve",
+    "find ", "reverse", "list ", "compare", "name ",
+];
+
+const CUES: [&str; 22] = [
+    "difference between", "differ", "what is", "what are", "what's", "how do", "how does", "how would", "why do",
+    "why would", "tell me about", "walk me through", "explain", "describe", "write a program", "write a function",
+    "write code", "can you write", "example of", "experience with", "experience in", "what do you",
+];
+
+/// Technical topics: a spoken line about one of these is worth answering even if the
+/// speech engine garbled the question words around it.
+const TOPICS: [&str; 28] = [
+    "abstraction", "inheritance", "polymorphism", "encapsulation", "interface", "recursion", "algorithm",
+    "complexity", "database", "normalization", "dependency injection", "design pattern", "garbage collection",
+    "linked list", "hash map", "binary tree", "sorting", "stored procedure", "linq", "async", "thread",
+    "rest api", "microservice", "solid principle", "index", "joins", "deadlock", "singleton",
+];
+
+fn strip_fillers(sentence: &str) -> String {
+    let mut s = sentence.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string();
+    loop {
+        let before = s.clone();
+        for f in FILLERS {
+            if let Some(rest) = s.strip_prefix(f) {
+                if rest.is_empty() || rest.starts_with(|c: char| !c.is_alphanumeric()) {
+                    s = rest.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string();
+                }
+            }
+        }
+        if s == before {
+            return s;
+        }
+    }
+}
+
+/// Does a transcribed utterance sound like something the candidate should answer?
+/// Speech recognition garbles words, so this errs on the side of answering: a wasted
+/// answer costs a few tokens, a missed question costs the candidate the moment.
 pub fn looks_like_question(text: &str) -> bool {
     let t = text.trim();
     if t.chars().count() < 8 {
         return false;
     }
-    if t.ends_with('?') {
+    if t.contains('?') {
         return true;
     }
+    if t.split_whitespace().count() < 3 {
+        return false;
+    }
     let lower = t.to_lowercase();
-    const STARTERS: [&str; 24] = [
-        "what", "why", "how", "when", "where", "who", "which", "can you", "could you", "would you",
-        "do you", "did you", "have you", "are you", "is there", "tell me", "walk me", "describe",
-        "explain", "give me", "talk about", "talk me", "share an example", "let's talk",
-    ];
-    STARTERS.iter().any(|s| lower.starts_with(s))
-        || lower.contains("tell me about")
-        || lower.contains("walk me through")
+    for sentence in lower.split(['.', '!', ';', ',']) {
+        let s = strip_fillers(sentence);
+        if !s.is_empty() && STARTERS.iter().any(|st| s.starts_with(st)) {
+            return true;
+        }
+    }
+    CUES.iter().any(|c| lower.contains(c)) || TOPICS.iter().any(|c| lower.contains(c))
 }
 
 #[cfg(test)]
@@ -240,6 +304,8 @@ mod tests {
         let p = build_system_prompt(&profile());
         assert!(p.contains("3 to 5 bullet points"));
         assert!(p.contains("at most 15 words"));
+        assert!(p.contains("never more than 5 bullets"));
+        assert!(p.contains("misheard"));
         assert!(p.contains("simple, everyday words"));
         assert!(!p.contains("detailed"));
     }
@@ -299,13 +365,65 @@ mod tests {
     }
 
     #[test]
-    fn question_detection() {
+    fn question_detection_basics() {
         assert!(looks_like_question("Can you tell me about yourself"));
         assert!(looks_like_question("What is a mutex?"));
         assert!(looks_like_question("Walk me through your last project"));
         assert!(!looks_like_question("Okay great thanks"));
         assert!(!looks_like_question("hmm?"));
         assert!(!looks_like_question("I think that makes sense to me now"));
+    }
+
+    /// Lines taken from a real session where ORBITAL stayed silent.
+    #[test]
+    fn question_detection_on_real_misses() {
+        for q in [
+            "And what is interface? What is the difference between interface and obstruction",
+            "D differeerence between interface and abstraction.",
+            "difference between abstaction and interface.",
+            "Write a program to reverse a sting",
+            "V is abstraction and V is inheritance",
+            "Okay, tell me about yourself.",
+            "Glasgow dear?",
+            "So, explain polymorphism",
+            "Now, how does garbage collection work",
+        ] {
+            assert!(looks_like_question(q), "should answer: {q}");
+        }
+    }
+
+    #[test]
+    fn question_detection_ignores_chatter() {
+        for q in ["Oh", "N Ho in", "Now my sting is p up", "But it is not the same", "Okay, good.", "Yeah that is fine", "Thank you so much"] {
+            assert!(!looks_like_question(q), "should ignore: {q}");
+        }
+    }
+
+    #[test]
+    fn filler_stripping() {
+        assert_eq!(strip_fillers("okay, so now what is a class"), "what is a class");
+        assert_eq!(strip_fillers("and"), "");
+        assert_eq!(strip_fillers("answer this"), "answer this");
+    }
+
+    #[test]
+    fn only_the_latest_suggestion_is_sent() {
+        let convo = vec![
+            ConvoLine { speaker: Speaker::Interviewer, text: "q1".into() },
+            ConvoLine { speaker: Speaker::Suggestion, text: "old answer".into() },
+            ConvoLine { speaker: Speaker::Interviewer, text: "q2".into() },
+            ConvoLine { speaker: Speaker::Suggestion, text: "new answer".into() },
+        ];
+        let m = build_task_message(&convo, "t");
+        assert!(m.contains("new answer") && !m.contains("old answer"));
+        assert!(m.contains("q1") && m.contains("q2"));
+    }
+
+    #[test]
+    fn stray_source_markers_do_not_become_chips() {
+        let (a, s) = split_sources("- one\n<<SOURCES>>\n- N-Tier\n- Voltrace\n<<SOURCES>>");
+        assert_eq!(a, "- one");
+        assert_eq!(s, vec!["N-Tier", "Voltrace"]);
     }
 
     #[test]

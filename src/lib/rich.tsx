@@ -3,6 +3,38 @@ import { Fragment, ReactNode, useState } from "react";
 // Marker the backend asks the model to emit before its resume-evidence list.
 export const SOURCES_MARKER = "<<SOURCES>>";
 
+const BULLET = /^\s*([-*•]|\d+[.)])\s+/;
+
+/** Keep at most `max` bullets outside code blocks; some models ignore the length rule. */
+export function capBullets(text: string, max = 5): string {
+  const out: string[] = [];
+  let inCode = false;
+  let count = 0;
+  let capped = false;
+  for (const line of text.split("\n")) {
+    if (line.trimStart().startsWith("```")) {
+      inCode = !inCode;
+      out.push(line);
+      continue;
+    }
+    if (inCode) {
+      out.push(line);
+      continue;
+    }
+    if (BULLET.test(line)) {
+      count++;
+      if (count > max) {
+        capped = true;
+        continue;
+      }
+    } else if (capped && line.trim()) {
+      continue; // stray prose after the limit
+    }
+    out.push(line);
+  }
+  return out.join("\n").trimEnd();
+}
+
 /** Split streamed text into the visible answer and (possibly partial) evidence. */
 export function splitAnswer(raw: string): { answer: string; sources: string[] } {
   const i = raw.indexOf(SOURCES_MARKER);
@@ -10,17 +42,20 @@ export function splitAnswer(raw: string): { answer: string; sources: string[] } 
     // Hide a partially-streamed marker such as "<<SOUR" at the very end.
     for (let n = Math.min(SOURCES_MARKER.length - 1, raw.length); n >= 1; n--) {
       if (raw.endsWith(SOURCES_MARKER.slice(0, n))) {
-        return { answer: raw.slice(0, raw.length - n).trimEnd(), sources: [] };
+        return { answer: capBullets(raw.slice(0, raw.length - n).trimEnd()), sources: [] };
       }
     }
-    return { answer: raw.trimEnd(), sources: [] };
+    return { answer: capBullets(raw.trimEnd()), sources: [] };
   }
+  const seen = new Set<string>();
   const sources = raw
     .slice(i + SOURCES_MARKER.length)
     .split("\n")
     .map((l) => l.trim().replace(/^[-•*]\s*/, "").trim())
-    .filter((l) => l && l.toLowerCase() !== "none");
-  return { answer: raw.slice(0, i).trimEnd(), sources };
+    // Models sometimes repeat the marker at the end; it must never show up as a chip.
+    .filter((l) => l && l.toLowerCase() !== "none" && !l.includes(SOURCES_MARKER))
+    .filter((l) => (seen.has(l) ? false : (seen.add(l), true)));
+  return { answer: capBullets(raw.slice(0, i).trimEnd()), sources };
 }
 
 const KEYWORDS = new Set(

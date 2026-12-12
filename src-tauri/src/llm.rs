@@ -137,7 +137,7 @@ pub fn build_body(cfg: &LlmConfig, system: &str, user: &UserMessage) -> (String,
                 None => json!(user.text),
             };
             // No temperature / max_tokens: newer reasoning models reject them.
-            let body = json!({
+            let mut body = json!({
                 "model": cfg.model,
                 "stream": true,
                 "messages": [
@@ -145,6 +145,10 @@ pub fn build_body(cfg: &LlmConfig, system: &str, user: &UserMessage) -> (String,
                     {"role":"user","content":content},
                 ],
             });
+            // gpt-oss on Groq "thinks" for seconds by default; short interview answers do not need it.
+            if cfg.base_url.contains("api.groq.com") && cfg.model.contains("gpt-oss") {
+                body["reasoning_effort"] = json!("low");
+            }
             (join_url(&cfg.base_url, "chat/completions"), body)
         }
     }
@@ -310,6 +314,17 @@ mod tests {
 
         let (_, b2) = build_body(&cfg(Wire::OpenAi), "SYS", &UserMessage { text: "Q".into(), image_jpeg_b64: Some("AAAA".into()) });
         assert_eq!(b2["messages"][1]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,AAAA");
+    }
+
+    #[test]
+    fn groq_gpt_oss_runs_with_low_reasoning_only() {
+        let user = UserMessage { text: "Q".into(), image_jpeg_b64: None };
+        let groq = LlmConfig { wire: Wire::OpenAi, base_url: "https://api.groq.com/openai/v1".into(), api_key: "k".into(), model: "openai/gpt-oss-120b".into() };
+        assert_eq!(build_body(&groq, "S", &user).1["reasoning_effort"], "low");
+        let other_model = LlmConfig { model: "llama-3.3-70b-versatile".into(), ..groq.clone() };
+        assert!(build_body(&other_model, "S", &user).1.get("reasoning_effort").is_none());
+        let other_host = LlmConfig { base_url: "https://api.openai.com/v1".into(), model: "gpt-oss-120b".into(), ..groq };
+        assert!(build_body(&other_host, "S", &user).1.get("reasoning_effort").is_none());
     }
 
     #[test]

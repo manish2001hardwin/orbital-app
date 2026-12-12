@@ -91,7 +91,7 @@ pub fn classify(e: &LlmError) -> (FailReason, Duration) {
 }
 
 fn looks_like_credit(lower_body: &str) -> bool {
-    ["credit balance", "insufficient_quota", "quota", "billing", "exceeded your current", "payment required", "out of credits"]
+    ["credit balance", "insufficient_quota", "exceeded your current quota", "billing", "payment required", "out of credits", "insufficient funds"]
         .iter()
         .any(|k| lower_body.contains(k))
 }
@@ -134,7 +134,11 @@ impl AllFailed {
             return "No AI provider is connected. Open Setup and add a key.".into();
         }
         let parts: Vec<String> = self.attempts.iter().map(|(p, r)| format!("{p}: {}", r.human())).collect();
-        format!("Could not get an answer. {}", parts.join(" · "))
+        let mut msg = format!("Could not get an answer. {}", parts.join(" · "));
+        if self.attempts.len() == 1 {
+            msg.push_str(". Connect a second provider in Setup → AI keys and ORBITAL will switch by itself.");
+        }
+        msg
     }
 }
 
@@ -345,7 +349,9 @@ mod tests {
     fn classification() {
         let h = |s: u16, b: &str| LlmError::Http { status: s, body: b.into(), retry_after: None };
         assert_eq!(classify(&h(429, "{}")).0, FailReason::Limit);
-        assert_eq!(classify(&h(429, "You exceeded your current quota")).0, FailReason::Credit);
+        assert_eq!(classify(&h(429, "You exceeded your current quota, please check your plan and billing")).0, FailReason::Credit);
+        // A plain free-tier rate limit that merely mentions a quota is a rate limit, not "no credit".
+        assert_eq!(classify(&h(429, "Rate limit reached on tokens per minute. Upgrade to raise your quota")).0, FailReason::Limit);
         assert_eq!(classify(&h(400, "Your credit balance is too low")).0, FailReason::Credit);
         assert_eq!(classify(&h(401, "bad key")).0, FailReason::Auth);
         assert_eq!(classify(&h(503, "")).0, FailReason::Server);
@@ -402,6 +408,15 @@ mod tests {
         assert_eq!(err.attempts.len(), 2);
         let msg = err.message();
         assert!(msg.contains("A: key not accepted") && msg.contains("B: rate limit reached"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn single_provider_failure_suggests_connecting_another() {
+        let a = serve(vec![Reply::Status(429, "")]).await;
+        let health = Health::default();
+        let (res, _) = go(&health, vec![cand("a", a)], Duration::from_secs(5)).await;
+        let msg = res.err().unwrap().message();
+        assert!(msg.contains("A: rate limit reached") && msg.contains("Connect a second provider"), "{msg}");
     }
 
     #[tokio::test]
